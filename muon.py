@@ -192,20 +192,45 @@ class MuonWithAuxAdam(torch.optim.Optimizer):
         for group in self.param_groups:
             if group["use_muon"]:
                 params = group["params"]
-                params_pad = params + [torch.empty_like(params[-1])] * (dist.get_world_size() - len(params) % dist.get_world_size())
-                for base_i in range(len(params))[::dist.get_world_size()]:
-                    if base_i + dist.get_rank() < len(params):
-                        p = params[base_i + dist.get_rank()]
+                world_size = dist.get_world_size() if dist.is_initialized() else 1
+                rank = dist.get_rank() if dist.is_initialized() else 0
+                for base_i in range(0, len(params), world_size):
+                    owner_ranks = list(range(world_size))
+                    # 1) 各自的 owner 先本地更新自己负责的那个参数
+                    idx = base_i + rank
+                    if idx < len(params):
+                        p = params[idx]
                         if p.grad is None:
-                            # continue
-                            p.grad = torch.zeros_like(p)  # Force synchronization
+                            p.grad = torch.zeros_like(p)
                         state = self.state[p]
                         if len(state) == 0:
                             state["momentum_buffer"] = torch.zeros_like(p)
                         update = muon_update(p.grad, state["momentum_buffer"], beta=group["momentum"])
                         p.mul_(1 - group["lr"] * group["weight_decay"])
-                        p.add_(update.reshape(p.shape), alpha=-group["lr"])
-                    dist.all_gather(params_pad[base_i:base_i + dist.get_world_size()], params_pad[base_i + dist.get_rank()])
+                        p.add_(update.reshape_as(p), alpha=-group["lr"])
+
+                    # 2) 把这一个批次里每个“owner”的参数依次广播到所有 rank
+                    if dist.is_initialized():
+                        for r in owner_ranks:
+                            src_idx = base_i + r
+                            if src_idx < len(params):
+                                src_p = params[src_idx]
+                                dist.broadcast(src_p.data, src=r)
+                # params = group["params"]
+                # params_pad = params + [torch.empty_like(params[-1])] * (dist.get_world_size() - len(params) % dist.get_world_size())
+                # for base_i in range(len(params))[::dist.get_world_size()]:
+                #     if base_i + dist.get_rank() < len(params):
+                #         p = params[base_i + dist.get_rank()]
+                #         if p.grad is None:
+                #             # continue
+                #             p.grad = torch.zeros_like(p)  # Force synchronization
+                #         state = self.state[p]
+                #         if len(state) == 0:
+                #             state["momentum_buffer"] = torch.zeros_like(p)
+                #         update = muon_update(p.grad, state["momentum_buffer"], beta=group["momentum"])
+                #         p.mul_(1 - group["lr"] * group["weight_decay"])
+                #         p.add_(update.reshape(p.shape), alpha=-group["lr"])
+                #     dist.all_gather(params_pad[base_i:base_i + dist.get_world_size()], params_pad[base_i + dist.get_rank()])
             else:
                 for p in group["params"]:
                     if p.grad is None:
